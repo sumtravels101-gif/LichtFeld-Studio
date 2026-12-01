@@ -17,6 +17,7 @@
 #include "core/scene_merge.hpp"
 #include "core/services.hpp"
 #include "core/sh_value_quant.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data_transform.hpp"
 #include "geometry/bounding_box.hpp"
 #include "geometry/euclidean_transform.hpp"
@@ -93,14 +94,29 @@ namespace lfs::vis {
             });
         }
 
-        void activateCropToolShape(const char* shape) {
+        void activateCropToolShape(const char* shape, const core::CropRole role = core::CropRole::Primary) {
             if (auto* editor = services().editorOrNull()) {
-                editor->setActiveOperator("builtin.cropbox", "translate");
+                editor->setActiveOperator(cropToolIdForRole(role), "translate");
             }
-            UnifiedToolRegistry::instance().setActiveTool("builtin.cropbox");
+            UnifiedToolRegistry::instance().setActiveTool(cropToolIdForRole(role));
             if (auto* gui = services().guiOrNull()) {
                 gui->gizmo().setCropToolShape(shape);
             }
+        }
+        // A pre-training ROI bounds training and never removes points, whatever asks it to crop.
+        [[nodiscard]] bool rejectsRoiCrop(const core::Scene& scene, const core::NodeId target_node_id) {
+            const auto* target = scene.getNodeById(target_node_id);
+            if (!target || !isPointCloudRoi(scene, *target))
+                return false;
+            LOG_WARN("'{}' is the training ROI and cannot crop the point cloud", target->name);
+            return true;
+        }
+
+        // The crop role an add command edits: a selected volume's own role, else the active tool's.
+        [[nodiscard]] core::CropRole requestedCropRole(const core::SceneNode& target, const core::SceneNode* owner) {
+            if (const auto role = target.cropRole())
+                return *role;
+            return activeCropRole(owner);
         }
         [[nodiscard]] op::SceneGraphCaptureOptions sceneGraphCaptureOptions(
             const bool include_selected_nodes = true,
@@ -707,12 +723,12 @@ namespace lfs::vis {
             prepareTrainingFromScene();
         });
 
-        // Handle PLY cycling with proper event emission for UI updates
+        // Handle node cycling with proper event emission for UI updates
         event_handlers_.subscribe<cmd::CyclePLY>([this](const auto&) {
-            // Check if rendering manager has split view enabled (in PLY comparison mode)
+            // Check if rendering manager has split view enabled (in node comparison mode)
             if (services().renderingOrNull()) {
                 auto settings = services().renderingOrNull()->getSettings();
-                if (lfs::vis::splitViewUsesPLYComparison(settings.split_view_mode)) {
+                if (lfs::vis::splitViewUsesNodeComparison(settings.split_view_mode)) {
                     // In split mode: advance the offset
                     services().renderingOrNull()->advanceSplitOffset();
                     LOG_DEBUG("Advanced split view offset");
@@ -1638,6 +1654,7 @@ namespace lfs::vis {
             ppisp_path_.clear();
             cached_params_.reset();
         }
+        mask_discovery_cache_.clear();
 
         state::SceneCleared{}.emit();
 
@@ -3019,9 +3036,10 @@ namespace lfs::vis {
             return node->id;
         }
 
+        // A point cloud's secondary Crop is selected directly, never through its owner.
         for (const core::NodeId child_id : node->children) {
             const auto* const child = scene_.getNodeById(child_id);
-            if (child && child->type == core::NodeType::CROPBOX) {
+            if (child && child->type == core::NodeType::CROPBOX && child->cropRole() == core::CropRole::Primary) {
                 return child_id;
             }
         }
@@ -3101,9 +3119,10 @@ namespace lfs::vis {
             return node->id;
         }
 
+        // A point cloud's secondary Crop is selected directly, never through its owner.
         for (const core::NodeId child_id : node->children) {
             const auto* const child = scene_.getNodeById(child_id);
-            if (child && child->type == core::NodeType::ELLIPSOID) {
+            if (child && child->type == core::NodeType::ELLIPSOID && child->cropRole() == core::CropRole::Primary) {
                 return child_id;
             }
         }
@@ -3531,6 +3550,62 @@ namespace lfs::vis {
         }
     }
 
+    size_t SceneManager::refreshDatasetSidecars() {
+        if (!hasDataset() && !scene_.hasTrainingData()) {
+            return 0;
+        }
+        // Camera instances are shared without locking with an active Trainer
+        // worker and its prefetch threads; never mutate mask paths mid-run.
+        if (const auto* trainer_mgr = services().trainerOrNull();
+            trainer_mgr &&
+            (trainer_mgr->isTrainingActive() ||
+             trainer_mgr->getState() == TrainingState::Stopping ||
+             trainer_mgr->isCompletionPending())) {
+            return 0;
+        }
+
+        std::filesystem::path dataset_path;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            dataset_path = dataset_path_;
+        }
+        std::string images_folder;
+        if (const auto* params = services().paramsOrNull()) {
+            if (dataset_path.empty()) {
+                dataset_path = params->getDatasetConfig().data_path;
+            }
+            images_folder = params->getDatasetConfig().images;
+        }
+        if (dataset_path.empty()) {
+            return 0;
+        }
+
+        const auto cameras = scene_.getAllCameras();
+        if (cameras.empty()) {
+            return 0;
+        }
+
+        const auto associated = lfs::io::associate_dataset_masks(
+            cameras,
+            dataset_path,
+            {.fail_on_ambiguous_mask = false, .images_folder = std::move(images_folder)},
+            &mask_discovery_cache_);
+        if (!associated) {
+            LOG_WARN("Mask refresh failed: {}", associated.error().user_message());
+            return 0;
+        }
+
+        if (associated->masks_bound > 0) {
+            const size_t nodes_synced = scene_.syncCameraAssetPaths(true, /*transient=*/true);
+            if (nodes_synced == 0) {
+                scene_.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED,
+                                      /*transient=*/true);
+            }
+            LOG_INFO("Refreshed dataset masks: {} mask(s) bound", associated->masks_bound);
+        }
+        return associated->masks_bound;
+    }
+
     void SceneManager::loadCheckpointForTraining(const std::filesystem::path& path,
                                                  const lfs::core::param::TrainingParameters& params) {
         LOG_TIMER("SceneManager::loadCheckpointForTraining");
@@ -3707,8 +3782,10 @@ namespace lfs::vis {
 
         std::unique_ptr<lfs::training::PPISP> ppisp;
         std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> early_stop_skybox;
         auto* trainer_mgr = services().trainerOrNull();
         lfs::training::Trainer* trainer = nullptr;
+        const bool trainer_was_finished = trainer_mgr && trainer_mgr->isFinished();
         if (trainer_mgr) {
             if (trainer_mgr->isPaused()) {
                 if (auto* active_trainer = trainer_mgr->getTrainer()) {
@@ -3726,6 +3803,10 @@ namespace lfs::vis {
             if (trainer && trainer->hasPPISP()) {
                 ppisp = trainer->takePPISP();
                 controller_pool = trainer->takePPISPControllerPool();
+            }
+            if (trainer && !trainer_was_finished &&
+                trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                early_stop_skybox = trainer->skybox_snapshot();
             }
         }
 
@@ -3752,6 +3833,31 @@ namespace lfs::vis {
         const glm::mat4 old_model_world =
             scene_.getWorldTransform(model_node->id);
 
+        struct PreservedSplatNode {
+            std::string name;
+            std::unique_ptr<lfs::core::SplatData> model;
+            glm::mat4 world_transform{1.0f};
+            bool visible = true;
+            bool locked = false;
+        };
+        std::vector<PreservedSplatNode> preserved_extra_splats;
+        bool has_preserved_background = false;
+        for (const auto* node : scene_.getNodes()) {
+            if (!node || node->id == model_node->id || node->type != core::NodeType::SPLAT || !node->model) {
+                continue;
+            }
+            if (node->name == lfs::core::kSkyboxBackgroundNodeName) {
+                has_preserved_background = true;
+            }
+            preserved_extra_splats.push_back({
+                .name = node->name,
+                .model = nullptr,
+                .world_transform = scene_.getWorldTransform(node->id),
+                .visible = node->visible,
+                .locked = node->locked,
+            });
+        }
+
         if (trainer_mgr) {
             if (!trainer_mgr->clearTrainer()) {
                 LOG_ERROR("switchToEditMode deferred while the training worker still owns the trainer");
@@ -3762,6 +3868,11 @@ namespace lfs::vis {
         // Keep the model owned by the scene until trainer teardown succeeds:
         // a deferred clear must not destroy it through a local unique_ptr.
         auto splat_data = std::move(model_node->model);
+        for (auto& extra : preserved_extra_splats) {
+            if (auto* node = scene_.getMutableNode(extra.name)) {
+                extra.model = std::move(node->model);
+            }
+        }
         // Edit mode has no training left to guide: the noise infill ends here, as in every export.
         try {
             if (auto without_noise = lfs::training::without_noise_infill(*splat_data)) {
@@ -3775,7 +3886,30 @@ namespace lfs::vis {
         } catch (const std::exception& e) {
             LOG_ERROR("Edit mode keeps the noise infill: {}", e.what());
         }
-        const size_t num_gaussians = splat_data->size();
+
+        // If the user switched to edit mode before training completed (e.g. from a paused skybox run),
+        // materialize the learned skybox as the separate Background shell node so it is not lost.
+        if (!has_preserved_background && early_stop_skybox &&
+            lfs::core::skybox_snapshot_is_non_black(*early_stop_skybox)) {
+            if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get())) {
+                const auto splat_allocator = makeViewerSplatTensorAllocator();
+                if (splat_allocator && !lfs::io::splatTensorsRendererReady(*bg_shell)) {
+                    if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_shell, splat_allocator); !migrated) {
+                        LOG_WARN("Background shell edit-mode migration skipped: {}", migrated.error().format());
+                    }
+                }
+                preserved_extra_splats.push_back({
+                    .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
+                    .model = std::move(bg_shell),
+                    .world_transform = old_model_world,
+                    .visible = true,
+                    .locked = false,
+                });
+                has_preserved_background = true;
+            }
+        }
+
+        size_t num_gaussians = splat_data->size();
 
         scene_.clear();
         {
@@ -3791,6 +3925,28 @@ namespace lfs::vis {
 
         // Restore the world transform
         scene_.setNodeTransform(edit_model_id, old_model_world);
+
+        for (auto& extra : preserved_extra_splats) {
+            if (!extra.model) {
+                continue;
+            }
+            const size_t extra_size = extra.model->size();
+            const core::NodeId extra_id = scene_.addSplat(extra.name, std::move(extra.model));
+            if (extra_id != core::NULL_NODE) {
+                scene_.markPayloadDiverged(extra_id);
+                scene_.setNodeTransform(extra_id, extra.world_transform);
+                scene_.setNodeVisibility(extra_id, extra.visible);
+                scene_.setNodeLocked(extra.name, extra.locked);
+                if (extra.visible) {
+                    num_gaussians += extra_size;
+                }
+            }
+        }
+        if (has_preserved_background) {
+            if (auto* rm = services().renderingOrNull()) {
+                rm->deactivateAutoSkyboxMode();
+            }
+        }
 
         if (ppisp) {
             setAppearanceModel(std::move(ppisp), std::move(controller_pool));
@@ -3813,6 +3969,25 @@ namespace lfs::vis {
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
     }
 
+    bool SceneManager::shouldUseCombinedModelForDataset() const {
+        if (const auto* const trainer = services().trainerOrNull()) {
+            const auto state = trainer->getState();
+            if (state == TrainingState::Starting || state == TrainingState::Running ||
+                state == TrainingState::Stopping) {
+                return false;
+            }
+        }
+        size_t splat_node_count = 0;
+        for (const auto* node : scene_.getNodes()) {
+            if (node && node->type == core::NodeType::SPLAT && node->model && node->model->size() > 0) {
+                if (++splat_node_count > 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     const lfs::core::SplatData* SceneManager::getModelForRendering() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -3820,7 +3995,7 @@ namespace lfs::vis {
         case ContentType::SplatFiles:
             return scene_.getCombinedModel();
         case ContentType::Dataset:
-            return scene_.getTrainingModel();
+            return shouldUseCombinedModelForDataset() ? scene_.getCombinedModel() : scene_.getTrainingModel();
         case ContentType::Empty:
             return scene_.hasNodes() ? scene_.getCombinedModel() : nullptr;
         }
@@ -3837,17 +4012,21 @@ namespace lfs::vis {
         const auto selection_generation = static_cast<std::uint64_t>(selection_.generation());
         const auto gaussian_selection_generation = scene_.selectionGeneration();
         const auto local_scene_generation = scene_.renderGeneration();
+        const bool use_combined_model =
+            content_type_ == ContentType::SplatFiles ||
+            (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
         const auto* current_model = options.metadata_only
                                         ? nullptr
-                                        : (content_type_ == ContentType::Dataset
-                                               ? scene_.getTrainingModel()
+                                        : (!use_combined_model
+                                               ? (content_type_ == ContentType::Dataset ? scene_.getTrainingModel()
+                                                                                        : nullptr)
                                                : (options.current_geometry ? scene_.getCurrentCombinedModel()
                                                                            : scene_.getCombinedModel()));
         // PointCloud tensors are public and can be edited in place without a Scene mutation
         // notification. Keep the small node scan, but do not reuse a state that owns a merged
         // point cloud unless those tensors acquire an explicit generation in the future.
         const auto visible_point_cloud_nodes = collectVisiblePointCloudNodes(scene_);
-        const auto node_active_sh_degrees = content_type_ == ContentType::SplatFiles
+        const auto node_active_sh_degrees = use_combined_model
                                                 ? scene_.getVisibleNodeActiveShDegrees()
                                                 : std::vector<int>{};
         const bool point_cloud_fallback = !options.metadata_only &&
@@ -3866,9 +4045,10 @@ namespace lfs::vis {
             cached_render_model_ == current_model &&
             cached_render_content_type_ == content_type_ &&
             cached_render_metadata_only_ == options.metadata_only &&
+            cached_render_use_combined_ == use_combined_model &&
             cached_render_state_->node_active_sh_degrees == node_active_sh_degrees) {
             SceneRenderState cached = *cached_render_state_;
-            if (cached.combined_model && !options.metadata_only && content_type_ == ContentType::SplatFiles) {
+            if (cached.combined_model && !options.metadata_only && use_combined_model) {
                 cached.owned_combined_model = scene_.sharePreparedCombinedModel();
                 if (cached.owned_combined_model.get() != cached.combined_model)
                     cached.owned_combined_model.reset();
@@ -3882,7 +4062,7 @@ namespace lfs::vis {
         // Get combined model or point cloud. Comparison and GUI overlays pass
         // metadata_only so this snapshot cannot start a combined-model worker.
         bool hidden_dataset_training_model = false;
-        if (!options.metadata_only && content_type_ == ContentType::SplatFiles) {
+        if (!options.metadata_only && use_combined_model) {
             state.combined_model = current_model;
             if (current_model) {
                 state.owned_combined_model = scene_.sharePreparedCombinedModel();
@@ -3952,6 +4132,24 @@ namespace lfs::vis {
         state.camera_scene_transforms = scene_.getVisibleCameraSceneTransforms();
         for (auto& transform : state.camera_scene_transforms) {
             transform = rendering::dataWorldTransformToVisualizerWorld(transform);
+        }
+
+        // Bind learned skybox orientation to the owning training/checkpoint node, not model_transforms.front().
+        {
+            std::optional<glm::mat4> owner_world;
+            if (const auto* const training_node = scene_.getNodeByUuid(scene_.getTrainingModelNodeUuid())) {
+                owner_world = scene_.getWorldTransform(training_node->id);
+            } else if (const auto visible_slots = scene_.getVisibleSplatNodeSlots();
+                       visible_slots.size() == 1 && visible_slots.front().node) {
+                owner_world = scene_.getWorldTransform(visible_slots.front().node->id);
+            }
+            if (owner_world) {
+                const glm::mat4 vis_transform = rendering::dataWorldTransformToVisualizerWorld(*owner_world);
+                state.skybox_world_to_data =
+                    glm::transpose(rendering::orthonormalizedRotation(vis_transform));
+            } else {
+                state.skybox_world_to_data = rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+            }
         }
 
         // Renderers consume masks in visible-model order. Scene selection state remains full-scene
@@ -4028,6 +4226,7 @@ namespace lfs::vis {
         cached_render_model_ = current_model;
         cached_render_content_type_ = content_type_;
         cached_render_metadata_only_ = options.metadata_only;
+        cached_render_use_combined_ = use_combined_model;
         SceneRenderState result = *cached_render_state_;
         result.owned_combined_model = std::move(owned_combined_model);
         return result;
@@ -4079,7 +4278,9 @@ namespace lfs::vis {
             // For dataset mode, get info from scene directly (Scene owns the model)
             info.has_model = scene_.hasNodes();
             if (info.has_model) {
-                info.num_gaussians = scene_.getTrainingModelGaussianCount();
+                info.num_gaussians = shouldUseCombinedModelForDataset()
+                                         ? scene_.getVisibleGaussianCount()
+                                         : scene_.getTrainingModelGaussianCount();
             }
             info.num_nodes = scene_.getNodeCount();
             info.source_type = "Dataset";
@@ -4120,6 +4321,8 @@ namespace lfs::vis {
     }
 
     void SceneManager::handleCropActivePly(const lfs::geometry::BoundingBox& crop_box, const bool inverse, const core::NodeId target_node_id) {
+        if (rejectsRoiCrop(scene_, target_node_id))
+            return;
         std::vector<std::string> splat_node_names;
         std::vector<std::string> pointcloud_node_names;
         bool had_selection = false;
@@ -4184,8 +4387,13 @@ namespace lfs::vis {
             return local_crop_box;
         };
 
-        const auto disable_crop_box_for_node = [this](const core::NodeId node_id) {
-            const core::NodeId cropbox_id = scene_.getCropBoxForSplat(node_id);
+        const auto disable_crop_box_for_node = [this, target_node_id](const core::NodeId node_id) {
+            const auto* source = scene_.getNodeById(target_node_id);
+            core::NodeId cropbox_id = source && source->type == core::NodeType::CROPBOX && source->parent_id == node_id
+                                          ? source->id
+                                          : scene_.getCropForRole(node_id, core::CropRole::Secondary, core::NodeType::CROPBOX);
+            if (cropbox_id == core::NULL_NODE && (!source || source->type != core::NodeType::CROPBOX))
+                cropbox_id = scene_.getCropBoxForSplat(node_id);
             if (cropbox_id == core::NULL_NODE)
                 return;
 
@@ -4241,6 +4449,12 @@ namespace lfs::vis {
             const size_t filtered_count = indices.size(0);
 
             if (filtered_count > 0 && filtered_count < num_points) {
+                const op::SceneGraphCaptureOptions history_options{
+                    .mode = op::SceneGraphCaptureMode::FULL,
+                    .include_selected_nodes = false,
+                    .include_scene_context = false,
+                };
+                auto history_before = op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options);
                 node->point_cloud = std::make_shared<lfs::core::PointCloud>(
                     means.index_select(0, indices), colors.index_select(0, indices));
                 node->gaussian_count.store(filtered_count, std::memory_order_release);
@@ -4249,6 +4463,9 @@ namespace lfs::vis {
                 LOG_INFO("Cropped PointCloud '{}': {} -> {} points", node_name, num_points, filtered_count);
 
                 disable_crop_box_for_node(node->id);
+                op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                    *this, "Crop Box", std::move(history_before),
+                    op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options)));
             }
         }
 
@@ -4317,6 +4534,8 @@ namespace lfs::vis {
     }
 
     void SceneManager::handleCropByEllipsoid(const glm::mat4& world_transform, const glm::vec3& radii, const bool inverse, const core::NodeId target_node_id) {
+        if (rejectsRoiCrop(scene_, target_node_id))
+            return;
         std::vector<std::string> splat_node_names;
         std::vector<std::string> pointcloud_node_names;
         bool had_selection = false;
@@ -4408,11 +4627,20 @@ namespace lfs::vis {
             const size_t filtered_count = indices.size(0);
 
             if (filtered_count > 0 && filtered_count < num_points) {
+                const op::SceneGraphCaptureOptions history_options{
+                    .mode = op::SceneGraphCaptureMode::FULL,
+                    .include_selected_nodes = false,
+                    .include_scene_context = false,
+                };
+                auto history_before = op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options);
                 node->point_cloud = std::make_shared<lfs::core::PointCloud>(
                     means.index_select(0, indices), colors.index_select(0, indices));
                 node->gaussian_count.store(filtered_count, std::memory_order_release);
                 scene_.markPayloadDiverged(node->id);
                 LOG_INFO("Ellipsoid cropped PointCloud '{}': {} -> {} points", node_name, num_points, filtered_count);
+                op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                    *this, "Crop Ellipsoid", std::move(history_before),
+                    op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options)));
             }
         }
 
@@ -4479,11 +4707,16 @@ namespace lfs::vis {
     void SceneManager::handleCropByPolygon(const glm::mat4& world_transform,
                                            const core::CropPolygonData& polygon,
                                            const core::NodeId target_node_id) {
+        if (rejectsRoiCrop(scene_, target_node_id))
+            return;
         const auto* target = scene_.getNodeById(target_node_id);
-        if (target && target->type == core::NodeType::CROP_POLYGON)
+        const core::NodeId source_volume_id = target && target->type == core::NodeType::CROP_POLYGON
+                                                  ? target->id
+                                                  : core::NULL_NODE;
+        if (source_volume_id != core::NULL_NODE)
             target = scene_.getNodeById(target->parent_id);
         if (target && target->type == core::NodeType::POINTCLOUD) {
-            cropPointCloudByPolygon(target->id, world_transform, polygon);
+            cropPointCloudByPolygon(target->id, world_transform, polygon, source_volume_id);
             return;
         }
         if (!target || target->type != core::NodeType::SPLAT || !target->model)
@@ -4530,7 +4763,7 @@ namespace lfs::vis {
 
     void SceneManager::cropPointCloudByPolygon(const core::NodeId node_id,
                                                const glm::mat4& world_transform,
-                                               const core::CropPolygonData& polygon) {
+                                               const core::CropPolygonData& polygon, const core::NodeId source_volume_id) {
         const auto* target = scene_.getNodeById(node_id);
         if (!target || !target->point_cloud || target->point_cloud->size() == 0 ||
             !core::crop_polygon::isValidOutline(polygon.vertices) ||
@@ -4566,8 +4799,14 @@ namespace lfs::vis {
         scene_.markPayloadDiverged(node->id);
         LOG_INFO("Polygon cropped PointCloud '{}': {} -> {} points", node_name, num_points, filtered_count);
 
-        // Like the crop box, the polygon stops filtering the cloud it cropped.
-        if (auto* const data = scene_.getCropPolygonData(scene_.getCropPolygonForSplat(node->id)))
+        // Disable the volume that supplied the crop, preserving any sibling ROI.
+        const auto* source = scene_.getNodeById(source_volume_id);
+        core::NodeId polygon_id = source && source->type == core::NodeType::CROP_POLYGON && source->parent_id == node->id
+                                      ? source->id
+                                      : scene_.getCropForRole(node->id, core::CropRole::Secondary, core::NodeType::CROP_POLYGON);
+        if (polygon_id == core::NULL_NODE && source_volume_id == core::NULL_NODE)
+            polygon_id = scene_.getCropPolygonForSplat(node->id);
+        if (auto* const data = scene_.getCropPolygonData(polygon_id))
             data->enabled = false;
 
         op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
@@ -5469,7 +5708,8 @@ namespace lfs::vis {
                 ? target->parent_id
                 : node_id;
 
-        auto cropbox_id = cap::ensureCropBox(*this, services().renderingOrNull(), parent_id);
+        const auto role = requestedCropRole(*target, scene_.getNodeById(parent_id));
+        auto cropbox_id = cap::ensureCropBox(*this, services().renderingOrNull(), parent_id, role);
         if (!cropbox_id) {
             const auto* parent = scene_.getNodeById(parent_id);
             LOG_WARN("Failed to add cropbox for '{}': {}",
@@ -5488,7 +5728,7 @@ namespace lfs::vis {
         }
 
         selectNode(*cropbox_id);
-        activateCropToolShape("box");
+        activateCropToolShape("box", role);
 
         LOG_INFO("Added cropbox '{}' as child of '{}'", cropbox->name, parent->name);
     }
@@ -5510,7 +5750,13 @@ namespace lfs::vis {
                 ? target->parent_id
                 : node_id;
 
-        auto ellipsoid_id = cap::ensureEllipsoid(*this, services().renderingOrNull(), parent_id);
+        const auto* owner = scene_.getNodeById(parent_id);
+        const auto role = requestedCropRole(*target, owner);
+        if (rejectsRoiEllipsoid(scene_, owner, role)) {
+            LOG_WARN("The training ROI of '{}' cannot be an ellipsoid; use a box or polygon", owner->name);
+            return;
+        }
+        auto ellipsoid_id = cap::ensureEllipsoid(*this, services().renderingOrNull(), parent_id, role);
         if (!ellipsoid_id) {
             const auto* parent = scene_.getNodeById(parent_id);
             LOG_WARN("Failed to add ellipsoid for '{}': {}",
@@ -5529,7 +5775,7 @@ namespace lfs::vis {
         }
 
         selectNode(*ellipsoid_id);
-        activateCropToolShape("ellipsoid");
+        activateCropToolShape("ellipsoid", role);
 
         LOG_INFO("Added ellipsoid '{}' as child of '{}'", ellipsoid->name, parent->name);
     }

@@ -150,7 +150,7 @@ EXPECTED_NUMBER_ROWS = {
         "training.tooltip.sh_upgrade_every",
         0,
         100,
-        100,
+        1,
         10_000,
         True,
     ),
@@ -540,6 +540,10 @@ EXPECTED_CHECKBOX_ROWS = {
         "training.save.keep_all_checkpoints",
         "training.tooltip.keep_all_checkpoints",
     ),
+    "session_colors": (
+        "training.save.session_colors",
+        "training.tooltip.session_colors",
+    ),
     "use_exposure_correction": (
         "training_params.exposure_correction",
         "training.tooltip.exposure_correction",
@@ -597,6 +601,10 @@ EXPECTED_CHECKBOX_ROWS = {
         "training.tooltip.ppisp_freeze_gaussians",
     ),
     "pose_opt": ("training_params.pose_opt", "training.tooltip.pose_opt"),
+    "calibration_correction": (
+        "training_params.calibration_correction",
+        "training.tooltip.calibration_correction",
+    ),
     "random": ("training.init.random_init", "training.tooltip.random_init"),
     "enable_eval": (
         "training_params.enable_eval",
@@ -637,6 +645,7 @@ EXPECTED_SELECT_ROWS = {
             (1, "training.options.bg.modulation"),
             (2, "training.options.bg.image"),
             (3, "training.options.bg.random"),
+            (4, "training.options.bg.skybox"),
         ),
     ),
     "normal_loss_space": (
@@ -690,9 +699,7 @@ EXPECTED_ADVANCED_IDS = (
     "densify_structure_weight",
     "morton_reorder_interval",
     "min_opacity",
-    "growth_grad_threshold",
     "grow_fraction",
-    "growth_exchange",
     "opacity_decay",
     "scale_decay",
     "means_noise_weight",
@@ -735,8 +742,8 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     assert property_view.NUMBER_PROPS == tuple(EXPECTED_NUMBER_ROWS)
     assert property_view.BOOL_PROPS == tuple(EXPECTED_CHECKBOX_ROWS)
     assert property_view.SELECT_PROPS == tuple(EXPECTED_SELECT_ROWS)
-    assert len(property_view.MIGRATED_PROP_IDS) == 85
-    assert len(set(property_view.MIGRATED_PROP_IDS)) == 85
+    assert len(property_view.MIGRATED_PROP_IDS) == 87
+    assert len(set(property_view.MIGRATED_PROP_IDS)) == 87
 
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
@@ -814,10 +821,8 @@ def test_strategy_applicability_filters_auto_rows_and_search(lf):
         "means_lr_end",
         "ray_depth_lr",
         "scaling_lr_end",
-        "growth_grad_threshold",
         "grow_fraction",
         "grow_until_iter",
-        "growth_exchange",
         "opacity_decay",
         "scale_decay",
         "means_noise_weight",
@@ -1483,6 +1488,25 @@ def _run_template_blocks(rml, run_id):
             pos = tag.end()
         blocks.append((opening.group(0), rml[opening.start() : pos]))
     return blocks
+
+
+def test_calibration_correction_row_sits_below_pose_refinement():
+    run_ids = [run.id for run in property_view.RUNS]
+    pose = run_ids.index("pose_opt_toggle")
+    assert run_ids[pose + 1] == "calibration_correction_toggle"
+    pose_run, calibration_run = property_view.RUNS[pose], property_view.RUNS[pose + 1]
+    assert calibration_run.prop_ids == ("calibration_correction",)
+    assert calibration_run.visibility_condition_id == pose_run.visibility_condition_id
+    assert calibration_run.disabled_condition_id == pose_run.disabled_condition_id
+
+    rml = TRAINING_RML.read_text(encoding="utf-8")
+    ((_, pose_block),) = _run_template_blocks(rml, "pose_opt_toggle")
+    ((_, calibration_block),) = _run_template_blocks(rml, "calibration_correction_toggle")
+    pose_end = rml.index(pose_block) + len(pose_block)
+    assert rml[pose_end : rml.index(calibration_block)].strip() == ""
+    assert calibration_block.replace(
+        "pv_calibration_correction_toggle_rows", "pv_pose_opt_toggle_rows"
+    ) == pose_block
 
 
 def test_run_templates_render_every_row_kind_they_contain():

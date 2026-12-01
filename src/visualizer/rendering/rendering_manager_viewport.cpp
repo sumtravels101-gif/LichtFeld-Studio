@@ -266,52 +266,15 @@ namespace lfs::vis {
         const RenderSettings& frame_settings);
 
     RenderingManager::ContentBounds RenderingManager::getContentBounds(const glm::ivec2& viewport_size) const {
-        const int viewport_width = std::max(viewport_size.x, 0);
-        const int viewport_height = std::max(viewport_size.y, 0);
-        ContentBounds bounds{
-            0.0f,
-            0.0f,
-            static_cast<float>(viewport_width),
-            static_cast<float>(viewport_height),
-            false};
-
-        if (split_view_service_.isGTComparisonActive(settings_)) {
-            glm::ivec2 content_dims{0, 0};
-            if (const auto service_dims = split_view_service_.gtContentDimensions()) {
-                content_dims = *service_dims;
-            } else {
-                content_dims = vulkan_gt_comparison_content_size_;
+        if (split_view_service_.isGTComparisonActive(settings_) && viewport_size.x > 0 && viewport_size.y > 0) {
+            std::lock_guard lock(vulkan_mesh_frame_mutex_);
+            const auto& split = vulkan_mesh_frame_.split_view;
+            if (split.enabled) {
+                const auto rect = split.contentRectAt(viewport_size);
+                return {float(rect.x), float(rect.y), float(rect.z), float(rect.w), true};
             }
-            if (content_dims.x <= 0 || content_dims.y <= 0 ||
-                viewport_width <= 0 || viewport_height <= 0) {
-                return bounds;
-            }
-
-            const float content_aspect = static_cast<float>(content_dims.x) / content_dims.y;
-            const float viewport_aspect = static_cast<float>(viewport_width) / viewport_height;
-
-            if (content_aspect > viewport_aspect) {
-                const int content_height =
-                    std::clamp(static_cast<int>(std::lround(static_cast<float>(viewport_width) / content_aspect)),
-                               1,
-                               viewport_height);
-                bounds.width = static_cast<float>(viewport_width);
-                bounds.height = static_cast<float>(content_height);
-                bounds.x = 0.0f;
-                bounds.y = static_cast<float>(std::max((viewport_height - content_height) / 2, 0));
-            } else {
-                const int content_width =
-                    std::clamp(static_cast<int>(std::lround(static_cast<float>(viewport_height) * content_aspect)),
-                               1,
-                               viewport_width);
-                bounds.height = static_cast<float>(viewport_height);
-                bounds.width = static_cast<float>(content_width);
-                bounds.x = static_cast<float>(std::max((viewport_width - content_width) / 2, 0));
-                bounds.y = 0.0f;
-            }
-            bounds.letterboxed = true;
         }
-        return bounds;
+        return {0.0f, 0.0f, float(std::max(viewport_size.x, 0)), float(std::max(viewport_size.y, 0)), false};
     }
 
     std::optional<RenderingManager::MutableViewerPanelInfo> RenderingManager::resolveViewerPanel(
@@ -344,15 +307,20 @@ namespace lfs::vis {
             return info.valid() ? std::optional<MutableViewerPanelInfo>(info) : std::nullopt;
         }
 
-        const auto render_layouts = split_view_service_.panelLayouts(settings_, full_render_width);
-        if (!render_layouts) {
-            return info.valid() ? std::optional<MutableViewerPanelInfo>(info) : std::nullopt;
-        }
-
         SplitViewPanelId panel = panel_override.value_or(split_view_service_.focusedPanel());
         if (screen_point && !panel_override) {
             const float divider_x = viewport_pos.x + (*screen_layouts)[0].width;
             panel = screen_point->x >= divider_x ? SplitViewPanelId::Right : SplitViewPanelId::Left;
+        }
+
+        if (isSplitWipeActive()) {
+            info.panel = panel;
+            return info.valid() ? std::optional{info} : std::nullopt;
+        }
+
+        const auto render_layouts = split_view_service_.panelLayouts(settings_, full_render_width);
+        if (!render_layouts) {
+            return info.valid() ? std::optional<MutableViewerPanelInfo>(info) : std::nullopt;
         }
 
         const size_t index = splitViewPanelIndex(panel);
@@ -399,15 +367,20 @@ namespace lfs::vis {
             return info.valid() ? std::optional<ViewerPanelInfo>(info) : std::nullopt;
         }
 
-        const auto render_layouts = split_view_service_.panelLayouts(settings_, full_render_width);
-        if (!render_layouts) {
-            return info.valid() ? std::optional<ViewerPanelInfo>(info) : std::nullopt;
-        }
-
         SplitViewPanelId panel = panel_override.value_or(split_view_service_.focusedPanel());
         if (screen_point && !panel_override) {
             const float divider_x = viewport_pos.x + (*screen_layouts)[0].width;
             panel = screen_point->x >= divider_x ? SplitViewPanelId::Right : SplitViewPanelId::Left;
+        }
+
+        if (isSplitWipeActive()) {
+            info.panel = panel;
+            return info.valid() ? std::optional{info} : std::nullopt;
+        }
+
+        const auto render_layouts = split_view_service_.panelLayouts(settings_, full_render_width);
+        if (!render_layouts) {
+            return info.valid() ? std::optional<ViewerPanelInfo>(info) : std::nullopt;
         }
 
         const size_t index = splitViewPanelIndex(panel);
@@ -1294,10 +1267,17 @@ namespace lfs::vis {
             }
         }
 
+        const glm::mat3 skybox_world_to_data =
+            scene_manager
+                ? scene_manager->buildRenderState({.metadata_only = true}).skybox_world_to_data
+                : lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
         const ExportPostProcessView view{
             .rotation = request.rotation,
             .focal_length_mm = request.focal_length_mm,
             .equirectangular_view = settings.equirectangular,
+            .orthographic = request.orthographic_override.value_or(settings.orthographic),
+            .skybox_sh = learnedSkyboxSnapshot(),
+            .skybox_world_to_data = skybox_world_to_data,
             .controller_predict_size = frame_lifecycle_service_.lastViewportSize(),
         };
         auto processed = applyExportPostProcess(
@@ -1353,10 +1333,17 @@ namespace lfs::vis {
             out[dst + 3] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
         }
         const auto settings = getSettings();
+        const glm::mat3 skybox_world_to_data =
+            scene_manager
+                ? scene_manager->buildRenderState({.metadata_only = true}).skybox_world_to_data
+                : lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
         const ExportPostProcessView view{
             .rotation = request.rotation,
             .focal_length_mm = request.focal_length_mm,
             .equirectangular_view = settings.equirectangular,
+            .orthographic = request.orthographic_override.value_or(settings.orthographic),
+            .skybox_sh = learnedSkyboxSnapshot(),
+            .skybox_world_to_data = skybox_world_to_data,
             .controller_predict_size = frame_lifecycle_service_.lastViewportSize(),
         };
         return from_legacy_expected(
@@ -1952,7 +1939,7 @@ namespace lfs::vis {
                                                    const std::optional<SplitViewPanelId> panel) {
         if (x < 0 || y < 0 || x >= source_size.x || y >= source_size.y)
             return -1.0f;
-        const float depth = sampleDepthAtPixel(x, y, panel, true, exact_surface_picking_, source_size);
+        const float depth = sampleDepthAtPixel(x, y, panel, true, exactSurfacePicking(), source_size);
         // Point-cloud readback already schedules its own GUI-only retry.
         if (depth == PointCloudVulkanRenderer::kDepthSamplePending && !viewport_artifact_service_.hasDepthSampler()) {
             markDirty(DirtyFlag::VIEWPORT, FrameReason::Overlay);
@@ -1966,16 +1953,13 @@ namespace lfs::vis {
     float RenderingManager::sampleDepthAtPixel(const int x, const int y,
                                                const std::optional<SplitViewPanelId> panel, const bool nonblocking,
                                                const bool require_exact_depth, glm::ivec2 source_size) const {
-        const float cached_depth = viewport_artifact_service_.sampleLinearDepthAt(
-            x,
-            y,
-            frame_lifecycle_service_.lastViewportSize(),
-            panel, nonblocking);
+        const bool wipe = isSplitWipeActive();
+        const float cached_depth = wipe ? -1.0f : viewport_artifact_service_.sampleLinearDepthAt(x, y, frame_lifecycle_service_.lastViewportSize(), panel, nonblocking);
         // Captured Gaussian tensors do not carry the published exact-depth coverage.
         // Dedicated samplers (point clouds / GT) retain their own depth contract.
         const bool full_frame_depth = !require_exact_depth || splitViewUsesGTComparison(settings_.split_view_mode) ||
-                                      splitViewUsesPLYComparison(settings_.split_view_mode);
-        if (viewport_artifact_service_.hasDepthSampler() || (full_frame_depth && cached_depth > 0.0f)) {
+                                      splitViewUsesNodeComparison(settings_.split_view_mode);
+        if (!wipe && (viewport_artifact_service_.hasDepthSampler() || (full_frame_depth && cached_depth > 0.0f))) {
             return cached_depth;
         }
 
@@ -1984,7 +1968,7 @@ namespace lfs::vis {
         }
 
         VksplatViewportRenderer::OutputSlot output_slot = VksplatViewportRenderer::OutputSlot::Main;
-        if (panel && isIndependentSplitViewActive()) {
+        if (panel && (wipe || isIndependentSplitViewActive())) {
             output_slot = *panel == SplitViewPanelId::Right
                               ? VksplatViewportRenderer::OutputSlot::SplitRight
                               : VksplatViewportRenderer::OutputSlot::SplitLeft;
@@ -2031,14 +2015,16 @@ namespace lfs::vis {
         const auto settings = getSettings();
         SceneRenderState scene_state;
         const lfs::core::SplatData* model = nullptr;
-        if (splitViewUsesPLYComparison(settings.split_view_mode)) {
+        if (splitViewUsesNodeComparison(settings.split_view_mode)) {
             scene_state = request.scene_manager->buildRenderState({.metadata_only = true});
             attachCustomEffect(scene_state, *request.scene_manager, scene_time_);
             const auto& scene = request.scene_manager->getScene();
-            const auto sample = resolvePlyComparisonDepthSample(
+            const auto sample = resolveNodeComparisonDepthSample(
                 scene,
                 settings.split_view_offset,
-                request.panel.value_or(SplitViewPanelId::Left));
+                request.panel.value_or(SplitViewPanelId::Left),
+                settings.split_view_left_node_id,
+                settings.split_view_right_node_id);
             if (sample.uses_owned_node_model && sample.node && hasRenderableGaussians(sample.model)) {
                 scopeSceneRenderStateToVisibleSplatNode(
                     scene_state,

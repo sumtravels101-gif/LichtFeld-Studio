@@ -50,7 +50,7 @@ namespace lfs::vis::gui {
             bool all_delete_enabled = false;
         };
 
-        explicit SceneGraphElement(const Rml::String& tag);
+        LFS_VIS_API explicit SceneGraphElement(const Rml::String& tag);
         ~SceneGraphElement() override;
 
         void setPanelScreenOffset(float x, float y);
@@ -136,6 +136,7 @@ namespace lfs::vis::gui {
             bool rename_enabled = false;
             int camera_uid = -1;
             std::optional<std::string> camera_loss_icon_color;
+            bool roi_volume = false;
         };
 
         struct FlatRow {
@@ -162,6 +163,7 @@ namespace lfs::vis::gui {
             bool can_rename = false;
             bool rename_enabled = false;
             std::optional<std::string> camera_loss_icon_color;
+            bool roi_volume = false;
         };
 
         struct RowSlot {
@@ -233,6 +235,7 @@ namespace lfs::vis::gui {
         void collectHierarchyIds(core::NodeId node_id,
                                  std::unordered_set<core::NodeId>& ids) const;
         void handlePrimaryClick(core::NodeId node_id);
+        [[nodiscard]] bool selectionContainsOnlyCamerasInGroup(core::NodeId node_id) const;
         void handleSecondaryClick(core::NodeId node_id, float mouse_x, float mouse_y);
         bool activateNode(core::NodeId node_id);
         bool selectKeyboardRow(size_t row_index, bool extend, bool toggle);
@@ -298,6 +301,7 @@ namespace lfs::vis::gui {
         core::NodeId context_menu_node_id_ = core::NULL_NODE;
         core::NodeId drag_source_id_ = core::NULL_NODE;
         std::vector<core::NodeId> drag_node_ids_;
+        uint64_t drag_payload_token_ = 0;
         core::NodeId drop_into_group_id_ = core::NULL_NODE;
         core::NodeId drop_parent_id_ = core::NULL_NODE;
         int drop_index_ = -1;
